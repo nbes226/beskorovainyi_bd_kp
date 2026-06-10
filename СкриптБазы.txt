@@ -1,0 +1,212 @@
+CREATE TABLE IF NOT EXISTS public."Пользователи"
+(
+    "ид_пользователя" SERIAL PRIMARY KEY,
+    "логин" VARCHAR(50) NOT NULL UNIQUE,
+    "пароль" VARCHAR(100) NOT NULL,
+    "полное_имя" VARCHAR(100),
+    "роль" VARCHAR(20) NOT NULL CHECK ("роль" IN ('Администратор', 'Пользователь')),
+    "активен" BOOLEAN DEFAULT TRUE
+);
+
+-- 4. Таблица "Партии_сырья"
+CREATE TABLE IF NOT EXISTS public."Партии_сырья"
+(
+    "ид_партии_сырья" SERIAL PRIMARY KEY,
+    "номер_партии" VARCHAR(50) NOT NULL UNIQUE,
+    "материал" VARCHAR(200) NOT NULL,
+    "поставщик" VARCHAR(150),
+    "дата_производства" DATE,
+    "срок_годности" DATE,
+    "серийный_номер" VARCHAR(100),
+    "количество" NUMERIC(12,3) DEFAULT 0,
+    "единица_измерения" VARCHAR(10) DEFAULT 'кг',
+    "статус" VARCHAR(30) DEFAULT 'Принята'
+);
+
+-- 5. Таблица "Партии_продукции"
+CREATE TABLE IF NOT EXISTS public."Партии_продукции"
+(
+    "ид_партии_продукции" SERIAL PRIMARY KEY,
+    "номер_партии" VARCHAR(50) NOT NULL UNIQUE,
+    "наименование_продукции" VARCHAR(200) NOT NULL,
+    "дата_производства" DATE,
+    "срок_годности" DATE,
+    "серийный_номер" VARCHAR(100),
+    "количество" NUMERIC(12,3) DEFAULT 0,
+    "единица_измерения" VARCHAR(10) DEFAULT 'шт',
+    "статус" VARCHAR(30) DEFAULT 'Готова'
+);
+
+-- 6. Таблица "История_перемещений"
+CREATE TABLE IF NOT EXISTS public."История_перемещений"
+(
+    "ид_записи" SERIAL PRIMARY KEY,
+    "тип_операции" VARCHAR(30) NOT NULL,
+    "дата_время" TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    "партия_сырья_ид" INTEGER,
+    "партия_продукции_ид" INTEGER,
+    "количество" NUMERIC(12,3) NOT NULL,
+    "откуда" VARCHAR(100),
+    "куда" VARCHAR(100),
+    "пользователь_ид" INTEGER,
+    "комментарий" TEXT,
+    CONSTRAINT "fk_ист_сырье" FOREIGN KEY ("партия_сырья_ид")
+        REFERENCES public."Партии_сырья"("ид_партии_сырья")
+        ON DELETE RESTRICT,
+    CONSTRAINT "fk_ист_продукция" FOREIGN KEY ("партия_продукции_ид")
+        REFERENCES public."Партии_продукции"("ид_партии_продукции")
+        ON DELETE RESTRICT,
+    CONSTRAINT "fk_ист_пользователь" FOREIGN KEY ("пользователь_ид")
+        REFERENCES public."Пользователи"("ид_пользователя")
+        ON DELETE SET NULL,
+    CONSTRAINT "check_тип_операции" CHECK (
+        "тип_операции" IN ('Приход сырья', 'Расход сырья', 'Выпуск продукции', 'Отгрузка продукции', 'Перемещение')
+    )
+);
+
+-- 7. Индексы для ускорения поиска
+CREATE INDEX IF NOT EXISTS "idx_сырье_номер" ON public."Партии_сырья" ("номер_партии");
+CREATE INDEX IF NOT EXISTS "idx_сырье_серийный" ON public."Партии_сырья" ("серийный_номер");
+CREATE INDEX IF NOT EXISTS "idx_сырье_срок" ON public."Партии_сырья" ("срок_годности");
+
+CREATE INDEX IF NOT EXISTS "idx_продукция_номер" ON public."Партии_продукции" ("номер_партии");
+CREATE INDEX IF NOT EXISTS "idx_продукция_серийный" ON public."Партии_продукции" ("серийный_номер");
+CREATE INDEX IF NOT EXISTS "idx_продукция_срок" ON public."Партии_продукции" ("срок_годности");
+
+CREATE INDEX IF NOT EXISTS "idx_история_дата" ON public."История_перемещений" ("дата_время");
+CREATE INDEX IF NOT EXISTS "idx_история_сырье" ON public."История_перемещений" ("партия_сырья_ид");
+CREATE INDEX IF NOT EXISTS "idx_история_продукция" ON public."История_перемещений" ("партия_продукции_ид");
+
+
+CREATE OR REPLACE FUNCTION public."fn_обновить_сырье_при_расходе"()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW."тип_операции" = 'Расход сырья' THEN
+        UPDATE public."Партии_сырья"
+        SET "количество" = "количество" - NEW."количество"
+        WHERE "ид_партии_сырья" = NEW."партия_сырья_ид";
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER "tr_расход_сырья"
+AFTER INSERT ON public."История_перемещений"
+FOR EACH ROW
+EXECUTE FUNCTION public."fn_обновить_сырье_при_расходе"();
+
+CREATE OR REPLACE FUNCTION public."fn_обновить_продукцию_при_отгрузке"()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW."тип_операции" = 'Отгрузка продукции' THEN
+        UPDATE public."Партии_продукции"
+        SET "количество" = "количество" - NEW."количество"
+        WHERE "ид_партии_продукции" = NEW."партия_продукции_ид";
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER "tr_отгрузка_продукции"
+AFTER INSERT ON public."История_перемещений"
+FOR EACH ROW
+EXECUTE FUNCTION public."fn_обновить_продукцию_при_отгрузке"();
+
+CREATE OR REPLACE FUNCTION public."fn_проверить_остаток_сырья"()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    текущий_остаток NUMERIC;
+BEGIN
+    IF NEW."тип_операции" = 'Расход сырья' THEN
+        SELECT "количество" INTO текущий_остаток
+        FROM public."Партии_сырья"
+        WHERE "ид_партии_сырья" = NEW."партия_сырья_ид";
+        IF текущий_остаток < NEW."количество" THEN
+            RAISE EXCEPTION 'Недостаточно сырья в партии %!', NEW."партия_сырья_ид";
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER "tr_проверка_расхода_сырья"
+BEFORE INSERT ON public."История_перемещений"
+FOR EACH ROW
+EXECUTE FUNCTION public."fn_проверить_остаток_сырья"();
+
+CREATE OR REPLACE FUNCTION public."fn_обновить_сырье_при_приходе"()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW."тип_операции" = 'Приход сырья' THEN
+        UPDATE public."Партии_сырья"
+        SET "количество" = "количество" + NEW."количество"
+        WHERE "ид_партии_сырья" = NEW."партия_сырья_ид";
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER "tr_приход_сырья"
+AFTER INSERT ON public."История_перемещений"
+FOR EACH ROW
+EXECUTE FUNCTION public."fn_обновить_сырье_при_приходе"();
+
+CREATE OR REPLACE FUNCTION public."fn_обновить_продукцию_при_выпуске"()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW."тип_операции" = 'Выпуск продукции' THEN
+        UPDATE public."Партии_продукции"
+        SET "количество" = "количество" + NEW."количество"
+        WHERE "ид_партии_продукции" = NEW."партия_продукции_ид";
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER "tr_выпуск_продукции"
+AFTER INSERT ON public."История_перемещений"
+FOR EACH ROW
+EXECUTE FUNCTION public."fn_обновить_продукцию_при_выпуске"();
+
+
+
+-- Пользователи
+INSERT INTO public."Пользователи" ("логин", "пароль", "полное_имя", "роль") VALUES
+('admin', 'admin', 'Иванов Иван Иванович', 'Администратор'),
+('sklad1', '12345678', 'Петров Пётр Петрович', 'Пользователь');
+
+-- Партии сырья
+INSERT INTO public."Партии_сырья" ("номер_партии", "материал", "поставщик", "дата_производства", "срок_годности", "серийный_номер", "количество", "единица_измерения") VALUES
+('С-2026-001', 'Сталь листовая 3мм', 'ООО "МеталлИнвест"', '2025-12-10', '2027-12-09', 'SN123456', 5000.000, 'кг'),
+('С-2026-002', 'Пластик АБС', 'ЗАО "ПолимерПлюс"', '2026-01-15', '2027-01-14', 'SN789012', 1200.000, 'кг'),
+('С-2026-003', 'Алюминий', 'ООО "АлюминийТорг"', '2026-02-01', '2027-02-01', 'SN345678', 3000.000, 'кг');
+
+-- Партии продукции
+INSERT INTO public."Партии_продукции" ("номер_партии", "наименование_продукции", "дата_производства", "срок_годности", "серийный_номер", "количество", "единица_измерения") VALUES
+('П-2026-001', 'Деталь корпуса', '2026-02-01', '2027-02-01', 'PR123456', 200, 'шт'),
+('П-2026-002', 'Кронштейн усиленный', '2026-02-10', '2027-02-10', 'PR654321', 150, 'шт'),
+('П-2026-003', 'Плата управления', '2026-03-01', '2028-03-01', 'PR789012', 50, 'шт');
+
+-- Несколько записей в истории перемещений (для демонстрации)
+INSERT INTO public."История_перемещений" ("тип_операции", "партия_сырья_ид", "партия_продукции_ид", "количество", "откуда", "куда", "пользователь_ид", "комментарий")
+VALUES
+('Приход сырья', 1, NULL, 5000, 'Поставщик "МеталлИнвест"', 'Склад сырья №1', 1, 'Поступление стали'),
+('Расход сырья', 1, NULL, 100, 'Склад сырья №1', 'Цех штамповки', 2, 'Выдано в производство'),
+('Выпуск продукции', NULL, 1, 200, 'Цех сборки', 'Склад готовой продукции', 1, 'Оприходована партия деталей'),
+('Отгрузка продукции', NULL, 1, 50, 'Склад готовой продукции', 'ООО "Автозапчасть"', 2, 'Отгружено покупателю');
+
+-- Сообщение об успешном завершении
+DO $$ 
+BEGIN
+    RAISE NOTICE 'База данных "МаркировкаПартий" успешно создана и заполнена тестовыми данными.';
+END $$;
